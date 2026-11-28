@@ -1,0 +1,4 @@
+.DS_Store
+# 서명한 단축어에는 서명한 사람의 Apple 계정 식별자가 들어간다. 서명 안 된 것만 둔다
+*.shortcut
+!*.unsigned.shortcut
