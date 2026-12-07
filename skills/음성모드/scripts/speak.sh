@@ -12,6 +12,10 @@
 #   speak.sh --on         음성 모드 스위치를 켜고 기록 화면 서버를 띄운다
 #   speak.sh --off        스위치를 끄고 읽던 것, 대기열, 서버를 멈춘다
 #   speak.sh --status     스위치 상태, 대기열 길이, 기록 화면 주소를 알려준다
+#   speak.sh --clear 조건  옛 기록 지우기 (--days N, --hours N, --id 3,5, --session 이름, --played, --all; 대기·읽는 중 제외)
+#   speak.sh --log [줄]   동작 기록(worker.log) 끝부분과 최근 진단 파일을 보여준다
+# 동작 기록은 ~/.claude/voice-mode/worker.log (1MB 넘으면 .1 로 돌림). say 가 VOICE_MODE_SAY_TIMEOUT(기본 60초),
+# afplay 가 VOICE_MODE_PLAY_TIMEOUT(기본 180초)을 넘기면 diag/ 에 상태·스택 샘플을 남기고 그 글만 건너뛴다.
 # 읽을 때 앞 글과 세션이 다르거나 뒤에 다른 세션 글이 기다리면 "<세션 이름> 세션입니다." 를 먼저 읽는다.
 # 세션 이름은 VOICE_MODE_SESSION > ~/.claude/sessions/<claude pid>.json 의 name > 현재 폴더 이름 순으로 정한다.
 # 단축어 "음성 멈춤"(pkill -x say) 처럼 say 가 밖에서 죽으면 --stop 과 같이 대기열을 비운다.
@@ -32,6 +36,11 @@ RATE="${VOICE_MODE_RATE:-200}"
 HEAD_MS="${VOICE_MODE_HEAD_MS:-600}"
 TAIL_MS="${VOICE_MODE_TAIL_MS:-800}"
 PORT="${VOICE_MODE_PORT:-47391}"
+# say 가 끝나지 않고 멈추면 대기열 전체가 막힌다(2026-12-08 6시간). 넘으면 진단을 남기고 그 글만 건너뛴다
+SAY_TIMEOUT="${VOICE_MODE_SAY_TIMEOUT:-60}"
+PLAY_TIMEOUT="${VOICE_MODE_PLAY_TIMEOUT:-180}"
+LOGFILE="${STATE_DIR}/worker.log"
+DIAGDIR="${STATE_DIR}/diag"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SELF="${SCRIPT_DIR}/$(basename "$0")"
 HIST="${SCRIPT_DIR}/voice_history.py"
@@ -39,6 +48,68 @@ URL="http://127.0.0.1:${PORT}/"
 mkdir -p "$QUEUE" "$LASTDIR"
 
 is_on() { [ -f "$SWITCH" ]; }
+
+# 동작 기록. 1MB 를 넘으면 worker.log.1 로 한 번 돌린다
+wlog() {
+  if [ -f "$LOGFILE" ] && [ "$(stat -f %z "$LOGFILE" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    mv -f "$LOGFILE" "${LOGFILE}.1"
+  fi
+  printf '%s [%s] %s\n' "$(perl -MPOSIX=strftime -MTime::HiRes=time -e '$t=time; printf "%s.%03d", strftime("%Y-%m-%d %H:%M:%S",localtime $t), ($t-int $t)*1000')" "$$" "$*" >> "$LOGFILE"
+}
+
+# 그때의 화면 상태(가볍게, 글마다)
+env_snapshot() {
+  local disp
+  disp="$(pmset -g log 2>/dev/null | awk '$4=="Notification" && /Display is turned/' | tail -1 | sed -E 's/[[:space:]]+/ /g')"
+  echo "last-display: ${disp:-?}"
+}
+
+# 기본 오디오 출력 장치(system_profiler 라 몇 초 걸린다 — 진단 때만)
+audio_output() {
+  SwitchAudioSource -c 2>/dev/null && return
+  system_profiler SPAudioDataType 2>/dev/null | awk '/Default Output Device: Yes/{print prev; exit} {gsub(/^ +|:$/,""); prev=$0}'
+}
+
+# 멈춘 프로세스의 진단: 상태, 스택 샘플, 열린 오디오 관련 파일, 환경
+diagnose() {
+  local pid="$1" what="$2" f
+  mkdir -p "$DIAGDIR"
+  f="${DIAGDIR}/$(date +%Y%m%d-%H%M%S)-${what}-${pid}.txt"
+  {
+    echo "== ${what} pid ${pid} timeout at $(date '+%F %T')"
+    echo "== ps"; ps -o pid,ppid,stat,etime,time,command -p "$pid"
+    echo "== env"; env_snapshot; echo "output=$(audio_output)"
+    echo "== pmset (최근 화면·잠자기)"; pmset -g log 2>/dev/null | awk '$4=="Notification"||$4=="Sleep"||$4=="Wake"||$4=="DarkWake"' | tail -8
+    echo "== pmset assertions"; pmset -g assertions 2>/dev/null | head -30
+    echo "== coreaudiod"; ps -o pid,stat,etime,%cpu,command -p "$(pgrep -x coreaudiod | head -1)" 2>/dev/null
+    echo "== lsof"; lsof -p "$pid" 2>/dev/null | tail -40
+    echo "== sample (3초 스택)"; sample "$pid" 3 2>&1 | head -200
+  } > "$f" 2>&1
+  # 진단 파일은 최근 30개만 둔다
+  ls -t "$DIAGDIR"/*.txt 2>/dev/null | tail -n +31 | while read -r old; do rm -f "$old"; done
+  echo "$f"
+}
+
+# pid 가 끝날 때까지 기다린다. pid 파일이 사라지면(밖에서 멈춤) 죽이고, 제한 시간을 넘으면 진단 뒤 죽인다
+# 돌려주는 값: 프로세스 종료 코드, 제한 시간 초과는 124
+wait_with_timeout() {
+  local pid="$1" limit="$2" what="$3" start now
+  start=$(date +%s)
+  while kill -0 "$pid" 2>/dev/null; do
+    [ -f "$PIDFILE" ] || { kill "$pid" 2>/dev/null; break; }
+    now=$(date +%s)
+    if [ $((now - start)) -ge "$limit" ]; then
+      wlog "TIMEOUT ${what} pid=${pid} after ${limit}s — diag $(diagnose "$pid" "$what")"
+      kill "$pid" 2>/dev/null
+      sleep 1
+      kill -0 "$pid" 2>/dev/null && { kill -9 "$pid" 2>/dev/null; wlog "${what} pid=${pid} needed SIGKILL"; }
+      wait "$pid" 2>/dev/null
+      return 124
+    fi
+    sleep 0.1
+  done
+  wait "$pid"
+}
 hist() { python3 "$HIST" "$@"; }
 
 session_name_from_pid() {
@@ -129,6 +200,7 @@ lock_alive() {
 
 start_worker() {
   if lock_alive; then return; fi
+  [ -d "$LOCK" ] && wlog "stale worker lock (pid $(cat "$LOCK/pid" 2>/dev/null || echo none) not alive) — restarting worker"
   rm -rf "$LOCK" 2>/dev/null
   if mkdir "$LOCK" 2>/dev/null; then
     nohup "$SELF" --worker >/dev/null 2>&1 &
@@ -154,12 +226,14 @@ stop_server() {
 next_item() { ls "$QUEUE"/*.txt 2>/dev/null | sort | head -1; }
 
 run_worker() {
+  wlog "worker start voice=${VOICE} rate=${RATE} say_timeout=${SAY_TIMEOUT}s play_timeout=${PLAY_TIMEOUT}s"
   while :; do
     local item; item="$(next_item)"
     if [ -z "$item" ]; then
       rm -rf "$LOCK"
       # 잠금을 푸는 사이에 들어온 글이 있으면 다시 맡는다
       [ -n "$(next_item)" ] && mkdir "$LOCK" 2>/dev/null && { echo $$ > "$LOCK/pid"; continue; }
+      wlog "worker exit (queue empty)"
       exit 0
     fi
     local playing="${STATE_DIR}/playing.txt"
@@ -180,34 +254,52 @@ run_worker() {
     # 파일로 먼저 만든 뒤 afplay 로 튼다. say 로 바로 틀면 Bluetooth 출력에서 끝이 잘리거나 엉뚱한 소리가 붙는다
     local audio="${STATE_DIR}/speaking.aiff"
     rm -f "$audio"
-    say -v "$VOICE" -r "$RATE" -o "$audio" -f "${STATE_DIR}/speaking.txt" &
-    local sp=$!
+    wlog "item #${id:-?} session=${session} chars=${#body}"
+    # 화면 상태 조회(pmset)는 몇 초 걸리므로 재생을 막지 않게 뒤에서 남긴다
+    ( wlog "env #${id:-?} $(env_snapshot)" ) &
+    local t0 t1 sp rc timedout=""
+    t0=$(date +%s)
+    say -v "$VOICE" -r "$RATE" -o "$audio" -f "${STATE_DIR}/speaking.txt" 2>>"$LOGFILE" &
+    sp=$!
     echo "$sp" > "$PIDFILE"
-    wait "$sp"
-    local rc=$?
+    wlog "say start pid=${sp}"
+    # 단축어 "음성 멈춤"은 say 만 죽이고 say.pid 를 지운다. pid 파일이 사라지면 멈춤으로 본다
+    wait_with_timeout "$sp" "$SAY_TIMEOUT" say
+    rc=$?
+    t1=$(date +%s)
+    wlog "say end pid=${sp} rc=${rc} took=$((t1 - t0))s audio=$(stat -f %z "$audio" 2>/dev/null || echo none)B"
+    [ $rc -eq 124 ] && timedout=say
     if [ $rc -eq 0 ] && [ -f "$PIDFILE" ]; then
-      afplay "$audio" &
+      t0=$(date +%s)
+      afplay "$audio" 2>>"$LOGFILE" &
       sp=$!
       echo "$sp" > "$PIDFILE"
-      # 단축어 "음성 멈춤"은 say 만 죽이고 say.pid 를 지운다. pid 파일이 사라지면 멈춤으로 본다
-      while kill -0 "$sp" 2>/dev/null; do
-        [ -f "$PIDFILE" ] || { kill "$sp" 2>/dev/null; break; }
-        sleep 0.1
-      done
-      wait "$sp"
+      wlog "afplay start pid=${sp} duration=$(afinfo "$audio" 2>/dev/null | awk '/estimated duration/{print $3}')s"
+      wait_with_timeout "$sp" "$PLAY_TIMEOUT" afplay
       rc=$?
+      t1=$(date +%s)
+      wlog "afplay end pid=${sp} rc=${rc} took=$((t1 - t0))s"
+      [ $rc -eq 124 ] && timedout=afplay
     elif [ $rc -eq 0 ]; then
       rc=1
     fi
     rm -f "$PIDFILE" "$playing"
     if [ $rc -eq 0 ]; then
       [ -n "$id" ] && hist status "$id" played
+      wlog "result #${id:-?} played"
+    elif [ -n "$timedout" ]; then
+      # 제한 시간 초과는 그 글만 건너뛰고 다음 글로 간다 ("못 들은 것 다시"로 다시 들을 수 있다)
+      rm -f "$SKIPFLAG"
+      [ -n "$id" ] && hist status "$id" skipped
+      wlog "result #${id:-?} skipped (timeout in ${timedout})"
     elif [ -f "$SKIPFLAG" ]; then
       rm -f "$SKIPFLAG"
       [ -n "$id" ] && hist status "$id" skipped
+      wlog "result #${id:-?} skipped (--skip) rc=${rc}"
     else
       # 밖에서 멈춤(--stop, 단축어 pkill) — 대기열을 비우고 끝낸다
       [ -n "$id" ] && hist status "$id" stopped
+      wlog "result #${id:-?} stopped rc=${rc} — clearing queue, worker exit"
       clear_queue
       rm -rf "$LOCK"
       exit 0
@@ -226,6 +318,7 @@ case "${1:-}" in
     exit 0
     ;;
   --off)
+    wlog "cmd --off from $(resolve_session)"
     rm -f "$SWITCH"
     stop_all
     stop_server
@@ -240,14 +333,30 @@ case "${1:-}" in
     exit 0
     ;;
   --stop)
+    wlog "cmd --stop from $(resolve_session) (playing pid=$(cat "$PIDFILE" 2>/dev/null || echo none))"
     stop_all
     echo "stopped (queue cleared)"
     exit 0
     ;;
   --skip)
+    wlog "cmd --skip from $(resolve_session) (playing pid=$(cat "$PIDFILE" 2>/dev/null || echo none))"
     touch "$SKIPFLAG"
     kill_current
     echo "skipped"
+    exit 0
+    ;;
+  --clear)
+    # 옛 기록 지우기. 예: --clear --days 3 / --clear --id 5,7 / --clear --session 이름 / --clear --all
+    shift
+    [ $# -eq 0 ] && { echo "조건이 필요합니다: --days N | --hours N | --id 3,5 | --session 이름 | --played | --all"; exit 2; }
+    wlog "cmd --clear $* from $(resolve_session)"
+    hist clear "$@"
+    exit $?
+    ;;
+  --log)
+    # 동작 기록 끝부분과 최근 진단 파일 목록
+    tail -n "${2:-40}" "$LOGFILE" 2>/dev/null || echo "no log yet (${LOGFILE})"
+    ls -t "$DIAGDIR"/*.txt 2>/dev/null | head -5 | sed 's/^/diag: /'
     exit 0
     ;;
   --history)
