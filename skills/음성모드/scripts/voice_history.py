@@ -11,6 +11,10 @@
   voice_history.py last <session>          이 세션의 마지막 기록 번호
   voice_history.py missed                   다시 들을 것(skipped, stopped, dropped) 번호를 오래된 순으로 출력
   voice_history.py list [n] [session]       터미널용 목록
+  voice_history.py clear [조건...]          기록 지우기. 조건은 함께 쓰면 모두 만족하는 것만 지운다
+        --days N / --hours N   그보다 오래된 것   --id 3,5,9   그 번호   --session 이름   그 세션
+        --played   끝까지 들은 것만             --all   조건 없이 전부
+      대기·읽는 중인 글은 지우지 않는다. 번호는 지워도 다시 쓰지 않는다(history.seq)
   voice_history.py serve <port> <speak.sh>  기록 화면 서버 (127.0.0.1 전용)
 """
 import fcntl
@@ -24,6 +28,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 STATE_DIR = os.path.expanduser("~/.claude/voice-mode")
 HISTORY = os.path.join(STATE_DIR, "history.jsonl")
 LOCKFILE = os.path.join(STATE_DIR, "history.lock")
+SEQFILE = os.path.join(STATE_DIR, "history.seq")
+ACTIVE = ("queued", "playing")
 KEEP_COUNT = 200
 KEEP_SECONDS = 7 * 24 * 3600
 MISSED = ("skipped", "stopped", "dropped")
@@ -76,7 +82,14 @@ def _write(rows):
 def add(session, text):
     with Locked():
         rows = _read()
-        new_id = (rows[-1]["id"] + 1) if rows else 1
+        # 기록을 지워도 번호를 다시 쓰지 않는다. 대기열에 남은 옛 번호와 섞이지 않게 하려는 것이다
+        try:
+            seq = int(open(SEQFILE).read().strip() or 0)
+        except (FileNotFoundError, ValueError):
+            seq = 0
+        new_id = max([seq] + [r["id"] for r in rows]) + 1
+        with open(SEQFILE, "w") as f:
+            f.write(str(new_id))
         now = time.time()
         rows.append({"id": new_id, "ts": now, "session": session, "text": text, "status": "queued"})
         rows = [r for r in rows if now - r["ts"] < KEEP_SECONDS][-KEEP_COUNT:]
@@ -93,6 +106,57 @@ def set_status(entry_id, status):
                 if status == "played":
                     r["played_at"] = time.time()
         _write(rows)
+
+
+def clear(ids=None, session=None, older_than=None, played_only=False, everything=False):
+    """조건에 맞는 기록을 지우고 지운 개수를 돌려준다. 대기·읽는 중은 남긴다."""
+    if not (ids or session or older_than or played_only or everything):
+        raise ValueError("조건이 없습니다 (전부 지우려면 --all)")
+    now = time.time()
+
+    def match(r):
+        if r["status"] in ACTIVE:
+            return False
+        if ids is not None and r["id"] not in ids:
+            return False
+        if session and r["session"] != session:
+            return False
+        if older_than is not None and now - r["ts"] < older_than:
+            return False
+        if played_only and r["status"] != "played":
+            return False
+        return True
+
+    with Locked():
+        rows = _read()
+        keep = [r for r in rows if not match(r)]
+        _write(keep)
+    return len(rows) - len(keep)
+
+
+def parse_clear(args):
+    kw = {}
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k == "--all":
+            kw["everything"] = True
+        elif k == "--played":
+            kw["played_only"] = True
+        elif k in ("--days", "--hours") and i + 1 < len(args):
+            n = float(args[i + 1])
+            kw["older_than"] = n * (86400 if k == "--days" else 3600)
+            i += 1
+        elif k == "--id" and i + 1 < len(args):
+            kw["ids"] = {int(x.lstrip("#")) for x in args[i + 1].split(",") if x.strip()}
+            i += 1
+        elif k == "--session" and i + 1 < len(args):
+            kw["session"] = args[i + 1]
+            i += 1
+        else:
+            raise ValueError(f"모르는 조건: {k}")
+        i += 1
+    return kw
 
 
 def get(entry_id):
@@ -140,19 +204,22 @@ ul{list-style:none;margin:0;padding:8px 16px}li{background:var(--card);border:1p
 .st.played{color:var(--ok)}.st.skipped,.st.stopped,.st.dropped{color:var(--bad)}.st.queued,.st.playing{color:var(--warn)}
 .sum{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .full{display:none;margin-top:6px;white-space:pre-wrap}li.open .full{display:block}li.open .sum{display:none}
-.play{flex:none}
+.play,.del{flex:none}.del{color:var(--bad)}
 </style></head><body>
 <header><h1>음성 기록</h1>
 <select id="ses"><option value="">세션: 전체</option></select>
 <label><input type="checkbox" id="onlyMissed"> 못 들은 것만</label>
 <button class="primary" id="missed">못 들은 것 다시</button>
 <button id="skip">다음</button><button id="stop">멈춤</button>
+<button id="clearView" title="지금 목록에 보이는 기록을 지웁니다 (대기·읽는 중 제외)">보이는 기록 지우기</button>
+<button id="clearOld" title="하루보다 오래된 기록을 지웁니다">하루 지난 것 지우기</button>
 <span id="state"></span></header>
 <ul id="list"></ul>
 <script>
 const H={'X-Voice-History':'1'};
 const LABEL=__LABEL__;
-let rows=[],openIds=new Set();
+let rows=[],openIds=new Set(),view=[];
+async function del(body,msg){if(!confirm(msg))return;const r=await fetch('/api/delete',{method:'POST',headers:{...H,'Content-Type':'application/json'},body:JSON.stringify(body)});document.getElementById('state').textContent=await r.text();load();}
 async function post(p){const r=await fetch(p,{method:'POST',headers:H});const t=await r.text();document.getElementById('state').textContent=t;load();}
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
 function fmt(ts){const d=new Date(ts*1000);return (d.getMonth()+1)+'-'+d.getDate()+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
@@ -161,15 +228,18 @@ function render(){
   const names=[...new Set(rows.map(r=>r.session))];
   sel.innerHTML='<option value="">세션: 전체</option>'+names.map(n=>'<option'+(n===cur?' selected':'')+'>'+esc(n)+'</option>').join('');
   const only=document.getElementById('onlyMissed').checked;
-  const view=rows.filter(r=>(!cur||r.session===cur)&&(!only||['skipped','stopped','dropped'].includes(r.status))).slice().reverse();
-  document.getElementById('list').innerHTML=view.map(r=>'<li data-id="'+r.id+'" class="'+(openIds.has(r.id)?'open':'')+'"><div class="row"><span class="id">#'+r.id+'</span><span class="time">'+fmt(r.ts)+'</span><span class="ses">'+esc(r.session)+'</span><span class="st '+r.status+'">'+(LABEL[r.status]||r.status)+'</span><span class="sum">'+esc(r.text)+'</span><button class="play" data-play="'+r.id+'">▶</button></div><div class="full">'+esc(r.text)+'</div></li>').join('')||'<li>기록 없음</li>';
+  view=rows.filter(r=>(!cur||r.session===cur)&&(!only||['skipped','stopped','dropped'].includes(r.status))).slice().reverse();
+  document.getElementById('list').innerHTML=view.map(r=>'<li data-id="'+r.id+'" class="'+(openIds.has(r.id)?'open':'')+'"><div class="row"><span class="id">#'+r.id+'</span><span class="time">'+fmt(r.ts)+'</span><span class="ses">'+esc(r.session)+'</span><span class="st '+r.status+'">'+(LABEL[r.status]||r.status)+'</span><span class="sum">'+esc(r.text)+'</span><button class="play" data-play="'+r.id+'">▶</button><button class="del" title="지우기" data-del="'+r.id+'">✕</button></div><div class="full">'+esc(r.text)+'</div></li>').join('')||'<li>기록 없음</li>';
 }
 async function load(){try{const r=await fetch('/api/history',{headers:H});rows=await r.json();render();}catch(e){document.getElementById('state').textContent='서버에 연결하지 못했습니다';}}
-document.getElementById('list').addEventListener('click',e=>{const p=e.target.dataset.play;if(p){e.stopPropagation();post('/api/replay/'+p);return;}
+document.getElementById('list').addEventListener('click',e=>{const d=e.target.dataset.del;if(d){e.stopPropagation();del({ids:[+d]},'#'+d+' 기록을 지울까요?');return;}
+  const p=e.target.dataset.play;if(p){e.stopPropagation();post('/api/replay/'+p);return;}
   const li=e.target.closest('li[data-id]');if(!li)return;const id=+li.dataset.id;openIds.has(id)?openIds.delete(id):openIds.add(id);render();});
 document.getElementById('ses').onchange=render;document.getElementById('onlyMissed').onchange=render;
 document.getElementById('missed').onclick=()=>post('/api/missed');
 document.getElementById('skip').onclick=()=>post('/api/skip');document.getElementById('stop').onclick=()=>post('/api/stop');
+document.getElementById('clearView').onclick=()=>{const ids=view.filter(r=>!['queued','playing'].includes(r.status)).map(r=>r.id);if(!ids.length)return;del({ids},'보이는 기록 '+ids.length+'개를 지울까요?');};
+document.getElementById('clearOld').onclick=()=>del({hours:24},'하루보다 오래된 기록을 지울까요?');
 load();setInterval(load,2000);
 </script></body></html>"""
 
@@ -211,6 +281,19 @@ def serve(port, speak):
             if not self._host_ok() or self.headers.get("X-Voice-History") != "1":
                 return self._send(403, "forbidden")
             p = self.path
+            if p == "/api/delete":
+                try:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                    kw = {}
+                    if isinstance(body.get("ids"), list):
+                        kw["ids"] = {int(x) for x in body["ids"]}
+                    if body.get("hours") is not None:
+                        kw["older_than"] = float(body["hours"]) * 3600
+                    deleted = clear(**kw)
+                except (ValueError, TypeError) as e:
+                    return self._send(400, f"지우지 못했습니다: {e}")
+                return self._send(200, f"{deleted}개 지웠습니다")
             if p.startswith("/api/replay/") and p[len("/api/replay/"):].isdigit():
                 args = ["--replay", p[len("/api/replay/"):]]
             elif p == "/api/missed":
@@ -253,6 +336,12 @@ def main():
                 print(r["id"])
     elif c == "list":
         cmd_list(int(a[1]) if len(a) > 1 else 20, a[2] if len(a) > 2 else None)
+    elif c == "clear":
+        try:
+            print(f"deleted {clear(**parse_clear(a[1:]))}")
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
     elif c == "serve":
         serve(int(a[1]), a[2])
     else:
