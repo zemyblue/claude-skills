@@ -1,6 +1,6 @@
 # claude-skills
 
-직접 만든 Claude Code 스킬을 모아 두는 비공개 저장소. 스킬 하나가 `skills/` 아래 폴더 하나다.
+직접 만든 Claude Code 스킬 모음. 스킬 하나가 `skills/` 아래 폴더 하나다.
 
 | 스킬 | 버전 | 내용 |
 |---|---|---|
@@ -9,7 +9,7 @@
 ## 설치
 
 ```sh
-git clone git@github.com:zemyblue/claude-skills.git ~/projects/claude-skills
+git clone https://github.com/zemyblue/claude-skills.git ~/projects/claude-skills
 cp -R ~/projects/claude-skills/skills/<스킬 이름> ~/.claude/skills/
 ```
 
@@ -24,3 +24,7 @@ cp -R ~/projects/claude-skills/skills/<스킬 이름> ~/.claude/skills/
 - `skills/<이름>/SKILL.md`가 있어야 한다. 버전을 올리면 그 파일의 버전 표와 위 표를 같이 고친다.
 - 쓰는 쪽(`~/.claude/skills/<이름>`)에서 고쳤으면 이 저장소로 복사해 온 뒤 커밋한다.
 - 계정 식별자, 토큰, 개인 경로가 든 파일은 넣지 않는다. 서명한 단축어(`*.shortcut`)는 `.gitignore`가 막는다.
+
+## 라이선스
+
+[MIT](LICENSE)

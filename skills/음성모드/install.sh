@@ -9,7 +9,12 @@ HOOK_CMD='"$HOME/.claude/skills/음성모드/scripts/hook-prompt.sh"'
 # 1. 스킬 폴더 자리 확인
 if [ "$SKILL_DIR" != "$TARGET" ]; then
   mkdir -p "$HOME/.claude/skills"
-  rm -rf "$TARGET"; cp -R "$SKILL_DIR" "$TARGET"
+  if [ -e "$TARGET" ]; then
+    BACKUP="${TARGET}.bak.$(date +%Y%m%d-%H%M%S)"
+    mv "$TARGET" "$BACKUP"
+    echo "기존 스킬 백업: $BACKUP"
+  fi
+  cp -R "$SKILL_DIR" "$TARGET"
   echo "스킬 복사: $TARGET"
 fi
 chmod +x "$TARGET"/scripts/*.sh "$TARGET/install.sh"
